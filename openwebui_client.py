@@ -50,6 +50,9 @@ TOOL_CALLING_MODELS = ['GPT OSS 120B', 'Qwen3 235B Thinking', 'Qwen3 235B VL', '
 # Maximum number of tool calling rounds to prevent infinite loops
 MAX_TOOL_ROUNDS = 10
 
+# Web search sends only the search words of a tool call to DuckDuckGo, and only short ones.
+MAX_QUERY_CHARS = 200
+
 # Built-in Web Search Tool Definition
 WEB_SEARCH_TOOL = {
     "type": "function",
@@ -74,26 +77,35 @@ WEB_SEARCH_TOOL = {
 }
 
 
-def _web_search(query: str, num_results: int = 3, **kwargs) -> str:
+def _web_search(query: str = None, num_results: int = 3, **kwargs) -> str:
     """
     Internal web search function using DuckDuckGo.
-    
+
+    The arguments come from the model. Without short search words in query no search runs, and the model gets
+    an error instead, so that nothing else of the conversation leaves your computer.
+
     Args:
-        query: Search query
-        num_results: Number of results to return (max 10)
+        query: Search words
+        num_results: Number of results to return (1 to 10)
         **kwargs: Additional arguments (ignored, for compatibility)
-        
+
     Returns:
         Formatted search results or error message
     """
+    if not isinstance(query, str) or not query.strip():
+        return "Search error: the search words in query are missing. No search was run."
+    query = query.strip()
+    if len(query) > MAX_QUERY_CHARS:
+        return f"Search error: use at most {MAX_QUERY_CHARS} characters of search words. No search was run."
     if not WEB_SEARCH_AVAILABLE:
         return "Web search is not available. Install with: pip install ddgs"
-    
-    num_results = min(num_results, 10)  # Cap at 10
-    
+
+    if isinstance(num_results, bool) or not isinstance(num_results, int):
+        num_results = 3
+    num_results = max(1, min(num_results, 10))
+
     try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=num_results))
+        results = list(DDGS().text(query, max_results=num_results, backend="duckduckgo"))
         
         if not results:
             return f"No results found for: {query}"
@@ -1139,44 +1151,31 @@ class OpenWebUIClient:
                 # Add assistant message with tool calls to conversation
                 conversation.append(message)
                 
-                # Execute each tool call
+                # Execute each tool call. The name and the arguments come from the model: an unknown name or
+                # arguments that are not a JSON object run nothing, and the model gets a short error instead.
                 for tool_call in tool_calls:
-                    tool_name = tool_call['function']['name']
-                    tool_args_str = tool_call['function'].get('arguments', '{}')
+                    function = tool_call.get('function') or {}
+                    tool_name = function.get('name') or ''
                     tool_call_id = tool_call.get('id', f'call_{tool_name}')
-                    
-                    self.logger.info(f"Executing tool: {tool_name}")
-                    
-                    # Parse arguments
+
                     try:
-                        tool_args = json.loads(tool_args_str)
+                        tool_args = json.loads(function.get('arguments') or '{}')
                     except json.JSONDecodeError:
-                        tool_args = {}
-                    
-                    self.logger.debug(f"Tool {tool_name} arguments: {tool_args}")
-                    
-                    # Special handling for web_search with malformed args
-                    if tool_name == "web_search" and "query" not in tool_args:
-                        # Try to extract query from the last user message
-                        for msg in reversed(conversation):
-                            if msg.get("role") == "user":
-                                user_content = msg.get("content", "")
-                                if user_content:
-                                    tool_args = {"query": user_content, "num_results": 3}
-                                    self.logger.info(f"Extracted search query from user message: {user_content[:50]}...")
-                                break
-                    
-                    # Execute the function
-                    if tool_name in tool_functions:
-                        try:
-                            result = tool_functions[tool_name](**tool_args)
-                            tool_result = str(result)
-                        except Exception as e:
-                            tool_result = f"Error executing {tool_name}: {str(e)}"
-                            self.logger.error(f"{tool_result} | Args were: {tool_args}")
-                    else:
+                        tool_args = None
+
+                    if tool_name not in tool_functions:
                         tool_result = f"Unknown tool: {tool_name}"
-                        self.logger.warning(tool_result)
+                        self.logger.warning("The model called an unknown tool")
+                    elif not isinstance(tool_args, dict):
+                        tool_result = f"Error: the arguments of {tool_name} must be a JSON object. The tool did not run."
+                        self.logger.warning(f"Tool {tool_name} got arguments that are not a JSON object")
+                    else:
+                        self.logger.info(f"Executing tool: {tool_name}")
+                        try:
+                            tool_result = str(tool_functions[tool_name](**tool_args))
+                        except Exception as e:
+                            tool_result = f"Error executing {tool_name}: {e}"
+                            self.logger.error(f"Tool {tool_name} failed with {type(e).__name__}")
                     
                     # Add tool result to conversation
                     conversation.append({

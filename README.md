@@ -219,34 +219,41 @@ for chunk in client.fill_in_the_middle(
 # Define tools for the model to use
 client = OpenWebUIClient()
 
-# Define a calculator tool
+# Define a calculator tool: one operation from a fixed list, applied to numbers
 calculator_tool = {
     "type": "function",
     "function": {
         "name": "calculator",
-        "description": "Perform mathematical calculations",
+        "description": "Apply one arithmetic operation to two numbers. Call it once per step.",
         "parameters": {
             "type": "object",
             "properties": {
-                "expression": {
-                    "type": "string",
-                    "description": "Math expression to evaluate"
-                }
+                "operation": {"type": "string", "enum": ["add", "subtract", "multiply", "divide"]},
+                "a": {"type": "number"},
+                "b": {"type": "number"}
             },
-            "required": ["expression"]
+            "required": ["operation", "a", "b"]
         }
     }
 }
 
-# Implement the actual function
-def calculator(expression: str) -> str:
-    import math
-    result = eval(expression)  # Simplified; use safe eval in production
-    return str(result)
+# Implement the actual function. The arguments come from the model, so the function checks them
+# and never runs text from the model as code.
+import operator
+OPERATIONS = {"add": operator.add, "subtract": operator.sub, "multiply": operator.mul, "divide": operator.truediv}
+
+def calculator(operation: str, a: float, b: float) -> str:
+    if operation not in OPERATIONS:
+        return f"Unknown operation {operation!r}"
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in (a, b)):
+        return "a and b must be numbers"
+    if operation == "divide" and b == 0:
+        return "Division by zero"
+    return str(OPERATIONS[operation](a, b))
 
 # Let the model decide when to use tools
 response = client.invoke_with_tools(
-    "What is the square root of 144 plus 5 to the power of 3?",
+    "What is 17.5 times 4, minus 12?",
     tools=[calculator_tool],
     tool_functions={"calculator": calculator}
 )

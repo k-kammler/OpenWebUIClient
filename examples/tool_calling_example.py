@@ -11,6 +11,8 @@ The LLM doesn't execute tools - it decides WHICH tool to call and with WHAT argu
 Your code executes the actual functions and returns results to the LLM.
 """
 
+import math
+import operator
 import sys
 from pathlib import Path
 
@@ -58,16 +60,19 @@ CALCULATOR_TOOL = {
     "type": "function",
     "function": {
         "name": "calculator",
-        "description": "Perform mathematical calculations. Use this for any math operations.",
+        "description": "Apply one arithmetic operation to one or two numbers. For a calculation with several steps, call it once per step.",
         "parameters": {
             "type": "object",
             "properties": {
-                "expression": {
+                "operation": {
                     "type": "string",
-                    "description": "Mathematical expression to evaluate, e.g., '2 + 2' or 'sqrt(16)'"
-                }
+                    "enum": ["add", "subtract", "multiply", "divide", "power", "sqrt"],
+                    "description": "The operation: a + b, a - b, a * b, a / b, a to the power of b, or the square root of a"
+                },
+                "a": {"type": "number", "description": "The first number"},
+                "b": {"type": "number", "description": "The second number, not used by sqrt"}
             },
-            "required": ["expression"]
+            "required": ["operation", "a"]
         }
     }
 }
@@ -100,7 +105,7 @@ GET_WEATHER_TOOL = {
 # TOOL IMPLEMENTATIONS (Actual Python functions that do the work)
 # =============================================================================
 
-def web_search(query: str, num_results: int = 3) -> str:
+def web_search(query: str = None, num_results: int = 3) -> str:
     """
     Search the web using DuckDuckGo.
     
@@ -111,14 +116,21 @@ def web_search(query: str, num_results: int = 3) -> str:
     Returns:
         Formatted search results
     """
+    # The arguments come from the model. Without short search words no search runs, so that nothing else of
+    # the conversation goes to the search engine.
+    if not isinstance(query, str) or not query.strip():
+        return "Search error: the search words in query are missing. No search was run."
+    if len(query) > 200:
+        return "Search error: use at most 200 characters of search words. No search was run."
     if not SEARCH_AVAILABLE:
         return "Web search is not available. Install with: pip install ddgs"
-    
-    num_results = min(num_results, 10)  # Cap at 10
-    
+
+    if isinstance(num_results, bool) or not isinstance(num_results, int):
+        num_results = 3
+    num_results = max(1, min(num_results, 10))
+
     try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=num_results))
+        results = list(DDGS().text(query.strip(), max_results=num_results, backend="duckduckgo"))
         
         if not results:
             return f"No results found for: {query}"
@@ -137,34 +149,61 @@ def web_search(query: str, num_results: int = 3) -> str:
         return f"Search error: {str(e)}"
 
 
-def calculator(expression: str) -> str:
+# The calculator takes numbers and one operation from this list. It never runs text from the model as code.
+OPERATIONS = {
+    "add": operator.add,
+    "subtract": operator.sub,
+    "multiply": operator.mul,
+    "divide": operator.truediv,
+    "power": math.pow,
+}
+LARGEST = 1e12  # the largest number the calculator takes or gives back
+LARGEST_EXPONENT = 100
+
+
+def _number(value, name):
+    """The value as a float, if it is a number within LARGEST. Text such as '2 + 2' is refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, not {type(value).__name__}")
+    if not math.isfinite(value) or abs(value) > LARGEST:
+        raise ValueError(f"{name} must be between -{LARGEST:g} and {LARGEST:g}")
+    return float(value)
+
+
+def calculator(operation: str, a: float, b: float = None) -> str:
     """
-    Safely evaluate a mathematical expression.
-    
+    Apply one operation to numbers that the model sends as arguments.
+
     Args:
-        expression: Math expression to evaluate
-        
+        operation: One of add, subtract, multiply, divide, power and sqrt
+        a: The first number
+        b: The second number, not used by sqrt
+
     Returns:
-        Result or error message
+        The result or an error message for the model
     """
-    import math
-    
-    # Safe evaluation with limited functions
-    allowed_names = {
-        'abs': abs, 'round': round, 'min': min, 'max': max,
-        'sum': sum, 'pow': pow,
-        'sqrt': math.sqrt, 'sin': math.sin, 'cos': math.cos,
-        'tan': math.tan, 'log': math.log, 'log10': math.log10,
-        'exp': math.exp, 'pi': math.pi, 'e': math.e
-    }
-    
     try:
-        # Replace common symbols
-        expression = expression.replace('^', '**')
-        result = eval(expression, {"__builtins__": {}}, allowed_names)
-        return f"{expression} = {result}"
-    except Exception as e:
-        return f"Calculation error: {str(e)}"
+        if not isinstance(operation, str) or (operation != "sqrt" and operation not in OPERATIONS):
+            raise ValueError(f"unknown operation {operation!r}")
+        x = _number(a, "a")
+        if operation == "sqrt":
+            if x < 0:
+                raise ValueError("sqrt needs a number that is not negative")
+            result = math.sqrt(x)
+        else:
+            if b is None:
+                raise ValueError(f"{operation} needs the second number b")
+            y = _number(b, "b")
+            if operation == "divide" and y == 0:
+                raise ValueError("division by zero")
+            if operation == "power" and abs(y) > LARGEST_EXPONENT:
+                raise ValueError(f"the exponent must be between -{LARGEST_EXPONENT} and {LARGEST_EXPONENT}")
+            result = OPERATIONS[operation](x, y)
+        if not math.isfinite(result) or abs(result) > LARGEST:
+            raise ValueError("the result is too large")
+    except (ValueError, OverflowError) as error:
+        return f"Calculation error: {error}"
+    return f"{result:.10g}"
 
 
 def get_weather(location: str, unit: str = "celsius") -> str:
